@@ -1,12 +1,16 @@
+import asyncio
 import os
 from datetime import datetime
-from typing import List, Optional, Set
+from typing import List, Optional
 
 import aiosqlite
 
 from config import DB_PATH
 
 _connection: Optional[aiosqlite.Connection] = None
+# Scheduled reminders share the update handler's connection. Keep them from
+# reading or committing a roster while it is being replaced.
+_roster_lock = asyncio.Lock()
 
 
 async def get_connection(db_path: str = DB_PATH) -> aiosqlite.Connection:
@@ -162,6 +166,11 @@ async def upsert_chat_member(
     last_name: Optional[str],
 ):
     now = datetime.now().isoformat()
+    if username:
+        await db.execute(
+            "UPDATE chat_members SET username = NULL WHERE chat_id = ? AND user_id != ? AND username = ? COLLATE NOCASE",
+            (chat_id, user_id, username),
+        )
     await db.execute(
         """
         INSERT INTO chat_members (user_id, chat_id, username, first_name, last_name, updated_at)
@@ -177,42 +186,12 @@ async def upsert_chat_member(
     await db.commit()
 
 
-async def find_members_by_name(db: aiosqlite.Connection, chat_id: int, name_part: str) -> List[dict]:
-    """Match a plain-text token against known members by exact name/username.
-
-    Must be an exact match, not a substring: a short common word (e.g. "или")
-    can otherwise accidentally match inside an unrelated first/last name and
-    wrongly pull an uninvolved person into a collection.
-
-    Compared in Python, not via SQL LOWER(): SQLite's built-in LOWER() only
-    folds ASCII case and leaves Cyrillic (and other non-ASCII) letters as-is,
-    so it would fail to match "Филипп" against "филипп".
-    """
-    if len(name_part) < 3:
-        return []
-    name = name_part.lower()
+async def get_chat_members(db: aiosqlite.Connection, chat_id: int) -> List[dict]:
     cursor = await db.execute(
         "SELECT user_id, username, first_name, last_name FROM chat_members WHERE chat_id = ?",
         (chat_id,),
     )
-    matches = []
-    for row in await cursor.fetchall():
-        if any((row[field] or "").lower() == name for field in ("username", "first_name", "last_name")):
-            matches.append(dict(row))
-    return matches
-
-
-async def get_member_by_username(db: aiosqlite.Connection, chat_id: int, username: str) -> Optional[dict]:
-    cursor = await db.execute(
-        """
-        SELECT user_id, username, first_name, last_name
-        FROM chat_members
-        WHERE chat_id = ? AND LOWER(COALESCE(username, '')) = ?
-        """,
-        (chat_id, username.lower()),
-    )
-    row = await cursor.fetchone()
-    return dict(row) if row else None
+    return [dict(row) for row in await cursor.fetchall()]
 
 
 async def find_user_id_by_username(db: aiosqlite.Connection, username: str) -> Optional[int]:
@@ -233,19 +212,51 @@ async def find_user_id_by_username(db: aiosqlite.Connection, username: str) -> O
 
 # --- active collections, scoped by chat ---
 
-async def create_collection(db: aiosqlite.Connection, message_id: int, chat_id: int):
-    await db.execute("DELETE FROM collection_members WHERE chat_id = ?", (chat_id,))
-    await db.execute(
-        """
-        INSERT INTO active_collection (chat_id, message_id, created_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(chat_id) DO UPDATE SET
-            message_id = excluded.message_id,
-            created_at = excluded.created_at
-        """,
-        (chat_id, message_id, datetime.now().isoformat()),
-    )
-    await db.commit()
+async def replace_collection(
+    db: aiosqlite.Connection,
+    chat_id: int,
+    message_id: int,
+    participants: list[tuple[Optional[int], Optional[str], str]],
+):
+    """Replace the roster atomically, carrying over marks only for an edit."""
+    async with _roster_lock:
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+            current = await get_active_collection(db, chat_id)
+            paid_ids, paid_names = set(), set()
+            if current and current["message_id"] == message_id:
+                cursor = await db.execute(
+                    "SELECT user_id, username FROM collection_members WHERE chat_id = ? AND paid = 1",
+                    (chat_id,),
+                )
+                for user_id, username in await cursor.fetchall():
+                    if user_id is not None:
+                        paid_ids.add(user_id)
+                    elif username:
+                        paid_names.add(username.lower())
+                await db.execute("DELETE FROM collection_members WHERE chat_id = ?", (chat_id,))
+            else:
+                # Deleting the previous collection cascades to its members.
+                await db.execute("DELETE FROM active_collection WHERE chat_id = ?", (chat_id,))
+                await db.execute(
+                    "INSERT INTO active_collection (chat_id, message_id, created_at) VALUES (?, ?, ?)",
+                    (chat_id, message_id, datetime.now().isoformat()),
+                )
+
+            await db.executemany(
+                """
+                INSERT INTO collection_members (chat_id, user_id, username, display_name, paid)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (chat_id, uid, name, label, uid in paid_ids or (name or "").lower() in paid_names)
+                    for uid, name, label in participants
+                ],
+            )
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 async def get_active_collection(db: aiosqlite.Connection, chat_id: int) -> Optional[dict]:
@@ -255,25 +266,9 @@ async def get_active_collection(db: aiosqlite.Connection, chat_id: int) -> Optio
 
 
 async def get_active_collections(db: aiosqlite.Connection) -> List[dict]:
-    cursor = await db.execute("SELECT * FROM active_collection ORDER BY created_at")
-    return [dict(row) for row in await cursor.fetchall()]
-
-
-async def add_collection_member(
-    db: aiosqlite.Connection,
-    chat_id: int,
-    user_id: Optional[int],
-    username: Optional[str],
-    display_name: Optional[str],
-):
-    await db.execute(
-        """
-        INSERT INTO collection_members (chat_id, user_id, username, display_name, paid)
-        VALUES (?, ?, ?, ?, 0)
-        """,
-        (chat_id, user_id, username, display_name),
-    )
-    await db.commit()
+    async with _roster_lock:
+        cursor = await db.execute("SELECT * FROM active_collection ORDER BY created_at")
+        return [dict(row) for row in await cursor.fetchall()]
 
 
 async def get_collection_member_by_user_id(
@@ -302,52 +297,41 @@ async def get_collection_member_by_username(
 
 
 async def mark_paid(db: aiosqlite.Connection, member_id: int, paid: bool):
-    await db.execute("UPDATE collection_members SET paid = ? WHERE id = ?", (1 if paid else 0, member_id))
-    await db.commit()
+    async with _roster_lock:
+        await db.execute("UPDATE collection_members SET paid = ? WHERE id = ?", (1 if paid else 0, member_id))
+        await db.commit()
 
 
 async def set_member_user_id(db: aiosqlite.Connection, member_id: int, user_id: int):
-    await db.execute("UPDATE collection_members SET user_id = ? WHERE id = ?", (user_id, member_id))
-    await db.commit()
-
-
-async def restore_paid_members(
-    db: aiosqlite.Connection,
-    chat_id: int,
-    user_ids: Set[int],
-    usernames: Set[str],
-):
-    if user_ids:
-        placeholders = ",".join("?" for _ in user_ids)
-        await db.execute(
-            f"UPDATE collection_members SET paid = 1 WHERE chat_id = ? AND user_id IN ({placeholders})",
-            (chat_id, *user_ids),
-        )
-    if usernames:
-        placeholders = ",".join("?" for _ in usernames)
-        await db.execute(
-            f"""
-            UPDATE collection_members SET paid = 1
-            WHERE chat_id = ? AND LOWER(COALESCE(username, '')) IN ({placeholders})
-            """,
-            (chat_id, *sorted(name.lower() for name in usernames)),
-        )
-    await db.commit()
-
-
-async def get_unpaid_members(db: aiosqlite.Connection, chat_id: int) -> List[dict]:
-    cursor = await db.execute(
-        "SELECT * FROM collection_members WHERE chat_id = ? AND paid = 0",
-        (chat_id,),
-    )
-    return [dict(row) for row in await cursor.fetchall()]
+    async with _roster_lock:
+        await db.execute("UPDATE collection_members SET user_id = ? WHERE id = ?", (user_id, member_id))
+        await db.commit()
 
 
 async def get_all_collection_members(db: aiosqlite.Connection, chat_id: int) -> List[dict]:
-    cursor = await db.execute("SELECT * FROM collection_members WHERE chat_id = ?", (chat_id,))
+    async with _roster_lock:
+        return await _read_members(db, chat_id)
+
+
+async def _read_members(db, chat_id):
+    cursor = await db.execute("SELECT * FROM collection_members WHERE chat_id = ? ORDER BY id", (chat_id,))
     return [dict(row) for row in await cursor.fetchall()]
 
 
-async def clear_collection(db: aiosqlite.Connection, chat_id: int):
-    await db.execute("DELETE FROM active_collection WHERE chat_id = ?", (chat_id,))
-    await db.commit()
+async def clear_collection(
+    db: aiosqlite.Connection, chat_id: int, message_id: Optional[int] = None, *,
+    expected_members: Optional[List[dict]] = None,
+) -> bool:
+    async with _roster_lock:
+        # A Telegram send can overlap an edit or reaction on the same post.
+        if expected_members is not None and await _read_members(db, chat_id) != expected_members:
+            return False
+        if message_id is None:
+            cursor = await db.execute("DELETE FROM active_collection WHERE chat_id = ?", (chat_id,))
+        else:
+            cursor = await db.execute(
+                "DELETE FROM active_collection WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            )
+        await db.commit()
+        return cursor.rowcount > 0

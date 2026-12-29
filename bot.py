@@ -9,13 +9,12 @@ from telegram.ext import (
     MessageHandler,
     MessageReactionHandler,
     CommandHandler,
-    TypeHandler,
     filters,
     ContextTypes,
     Defaults,
 )
-from telegram import Update
 
+import phrases
 from config import BOT_TOKEN, DB_PATH, WEBHOOK_URL, WEBHOOK_SECRET
 from storage import (
     clear_collection,
@@ -31,7 +30,6 @@ from collector import (
     handle_collection_message,
     handle_reaction_update,
     get_organizer_id,
-    get_collection_started_message,
     is_organizer,
     send_reminder,
     get_status_text,
@@ -64,34 +62,24 @@ async def on_message(update, context: ContextTypes.DEFAULT_TYPE):
 
     db = await get_connection()
     await upsert_chat_member(db, user.id, chat_id, user.username, user.first_name, user.last_name)
-    is_edit = update.edited_message is not None
-    logger.info(
-        "%s chat=%d type=%s from=@%s text=%s",
-        "EDIT" if is_edit else "MSG",
-        chat_id,
-        message.chat.type,
-        user.username,
-        (message.text or message.caption or "")[:80],
-    )
-
     if not await is_organizer(db, user):
         return
 
+    is_edit = update.edited_message is not None
+    if is_edit:
+        collection = await get_active_collection(db, chat_id)
+        if not collection or collection["message_id"] != message.message_id:
+            return
+
     outcome = None
     if has_payment_details(message):
-        logger.info("Payment details detected from organizer in chat %d (edit=%s)", chat_id, is_edit)
         outcome = await handle_collection_message(message, chat_id)
 
     if outcome == COLLECTION_CREATED:
-        await message.reply_text(get_collection_started_message())
+        await message.reply_text(phrases.started(chat_id))
     elif outcome is None and is_edit:
-        collection = await get_active_collection(db, chat_id)
-        if collection and collection["message_id"] == message.message_id:
-            await clear_collection(db, chat_id)
-            logger.info(
-                "Collection cleared in chat %d: the edited message lost its payment details or participants",
-                chat_id,
-            )
+        await clear_collection(db, chat_id, message.message_id)
+        logger.info("Collection cleared after organizer edit in chat %d", chat_id)
 
 
 # ── reaction handler ──
@@ -107,7 +95,6 @@ async def on_reaction(update, context: ContextTypes.DEFAULT_TYPE):
         message_id=reaction.message_id,
         user=reaction.user,
         new_reaction=reaction.new_reaction,
-        old_reaction=reaction.old_reaction,
     )
 
 
@@ -115,13 +102,13 @@ async def on_reaction(update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_start(update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Бот-коллектор запущен. Слушаю чат.")
+    await update.message.reply_text(phrases.HELP)
 
 
 async def cmd_status(update, context: ContextTypes.DEFAULT_TYPE):
     db = await get_connection()
     if not await is_organizer(db, update.effective_user):
-        await update.message.reply_text("Только организатор может смотреть статус.")
+        await update.message.reply_text("Статус сбора доступен только организатору.")
         return
     text = await get_status_text(db, update.effective_chat.id)
     await update.message.reply_text(text)
@@ -130,10 +117,10 @@ async def cmd_status(update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_reset(update, context: ContextTypes.DEFAULT_TYPE):
     db = await get_connection()
     if not await is_organizer(db, update.effective_user):
-        await update.message.reply_text("Только организатор может сбросить сбор.")
+        await update.message.reply_text("Сбросить сбор может только организатор.")
         return
-    await clear_collection(db, update.effective_chat.id)
-    await update.message.reply_text("Сбор сброшен.")
+    cleared = await clear_collection(db, update.effective_chat.id)
+    await update.message.reply_text("Сбор сброшен." if cleared else "Сбрасывать нечего, активного сбора нет.")
 
 
 # ── scheduled reminders ──
@@ -176,28 +163,6 @@ def setup_jobs(application: Application):
     )
 
 
-async def raw_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.message or update.edited_message
-    if message:
-        logger.info(
-            "[RAW] %s chat_id=%d from=@%s type=%s text=%s",
-            "edited_message" if update.edited_message else "message",
-            message.chat_id,
-            message.from_user.username if message.from_user else None,
-            message.chat.type,
-            (message.text or message.caption or "")[:80],
-        )
-    elif update.message_reaction:
-        logger.info(
-            "[RAW] reaction chat_id=%d msg_id=%d user=%s",
-            update.message_reaction.chat.id,
-            update.message_reaction.message_id,
-            update.message_reaction.user.username if update.message_reaction.user else None,
-        )
-    else:
-        logger.info("[RAW] update type=%s", type(update).__name__)
-
-
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     error = context.error
     update_id = getattr(update, "update_id", None)
@@ -223,10 +188,8 @@ async def main():
 
     app = Application.builder().token(BOT_TOKEN).defaults(Defaults(tzinfo=_MSK)).build()
 
-    app.add_handler(TypeHandler(Update, raw_update), group=-1)
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("reset", cmd_reset))
+    for name, handler in (("start", cmd_start), ("status", cmd_status), ("reset", cmd_reset)):
+        app.add_handler(CommandHandler(name, handler, filters=~filters.UpdateType.EDITED_MESSAGE))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
     app.add_handler(MessageReactionHandler(on_reaction))
     app.add_error_handler(on_error)

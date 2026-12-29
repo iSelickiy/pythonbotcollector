@@ -1,6 +1,6 @@
+from collections import Counter
 import html
 import logging
-import random
 import re
 import unicodedata
 from datetime import datetime
@@ -10,12 +10,14 @@ from zoneinfo import ZoneInfo
 from telegram import Message, User
 from telegram.ext import ContextTypes
 
+from telegram.helpers import mention_html
+
+import phrases
 from config import ORGANIZER_ID, ORGANIZER_USERNAME
 from storage import (
-    add_collection_member,
     clear_collection,
-    create_collection,
-    find_members_by_name,
+    get_chat_members,
+    replace_collection,
     find_user_id_by_username,
     get_active_collection,
     get_active_collections,
@@ -23,11 +25,8 @@ from storage import (
     get_collection_member_by_user_id,
     get_collection_member_by_username,
     get_connection,
-    get_member_by_username,
     get_setting,
-    get_unpaid_members,
     mark_paid,
-    restore_paid_members,
     set_member_user_id,
     set_setting,
     upsert_chat_member,
@@ -106,8 +105,8 @@ async def get_organizer_mention(db) -> str:
         return f"@{ORGANIZER_USERNAME}"
     organizer_id = await get_organizer_id(db)
     if organizer_id:
-        return f'<a href="tg://user?id={organizer_id}">организатору</a>'
-    return "организатору"
+        return f'<a href="tg://user?id={organizer_id}">организатор</a>'
+    return "организатор"
 
 
 # T-Bank (ex-Tinkoff) payment links, subdomains included: tbank.ru/cf/…,
@@ -212,63 +211,27 @@ async def extract_participants(
         plain_text_parts.append(_text_without_entity_ranges(text, entity_ranges))
 
     tokens = re.split(r"[\s,;]+", " ".join(plain_text_parts))
-    plain_names_found: Set[int] = set()
-    for token in tokens:
-        cleaned = clean_name_token(token)
-        if len(cleaned) >= 3:
-            members = await find_members_by_name(db, chat_id, cleaned)
-            plain_names_found.update(member["user_id"] for member in members)
-
-    all_user_ids = tracked_user_ids | plain_names_found
-
-    for username in tracked_usernames:
-        member = await get_member_by_username(db, chat_id, username)
-        if member:
-            all_user_ids.add(member["user_id"])
-
+    names = {clean_name_token(token).lower() for token in tokens}
     participants = []
-    resolved_usernames = set()
-    for user_id in all_user_ids:
-        cursor = await db.execute(
-            """
-            SELECT username, first_name, last_name
-            FROM chat_members
-            WHERE user_id = ? AND chat_id = ?
-            """,
-            (user_id, chat_id),
+    members = await get_chat_members(db, chat_id)
+    # Older databases may list multiple owners. Bind ambiguous tags on reaction.
+    owners = Counter(m["username"].lower() for m in members if m["username"])
+    for member in members:
+        uid = member["user_id"]
+        username = (member["username"] or "").lower() or None
+        # Match full words in Python because SQLite LOWER misses Cyrillic.
+        matched = any(
+            value and len(value) >= 3 and value.lower() in names
+            for value in (member["first_name"], member["last_name"], username)
         )
-        row = await cursor.fetchone()
-        if row:
-            username = row["username"].lower() if row["username"] else None
-            display_name = row["first_name"] or row["last_name"] or row["username"] or str(user_id)
-        else:
-            username = None
-            display_name = str(user_id)
+        if uid in tracked_user_ids or (username in tracked_usernames and owners[username] == 1) or matched:
+            label = member["first_name"] or member["last_name"] or username or str(uid)
+            participants.append((uid, username, label))
+            tracked_usernames.discard(username)
 
-        if username:
-            resolved_usernames.add(username)
-        participants.append((user_id, username, display_name))
-
-    for username in tracked_usernames - resolved_usernames:
+    for username in sorted(tracked_usernames):
         participants.append((None, username, f"@{username}"))
-
     return participants
-
-
-COLLECTION_STARTED_PHRASES = (
-    "⚽💰 Сбор открыт! Реагируйте на сообщение — я слежу за каждым, я всё-таки коллектор.",
-    "Новый сбор стартовал. Поле забронировано, осталось забронировать вашу совесть на оплату.",
-    "Внимание, деньги любят счёт, а я люблю реакции на это сообщение. Погнали!",
-    "Сбор в деле! Кто не поставит реакцию до игры — весь матч слышит от меня «а денежку?».",
-    "Официально: касса открыта. Я не банк, но памятью на должников не уступлю.",
-    "Мяч круглый, поле большое, а сбор — уже активен. Не тяните с оплатой до свистка.",
-    "Новый сбор запущен! Я коллектор не только по имени — буду вежливо, но упорно стучаться за оплатой.",
-    "Всё, сбор пошёл! Реакция на это сообщение = ты в игре. Без неё — только на трибуне должников.",
-)
-
-
-def get_collection_started_message() -> str:
-    return random.choice(COLLECTION_STARTED_PHRASES)
 
 
 COLLECTION_CREATED = "created"
@@ -296,20 +259,7 @@ async def handle_collection_message(message: Message, chat_id: int) -> Optional[
     existing = await get_active_collection(db, chat_id)
     same_message = bool(existing and existing["message_id"] == message.message_id)
 
-    paid_user_ids: Set[int] = set()
-    paid_usernames: Set[str] = set()
-    if same_message:
-        old_members = await get_all_collection_members(db, chat_id)
-        paid_user_ids = {m["user_id"] for m in old_members if m["paid"] and m["user_id"]}
-        paid_usernames = {m["username"] for m in old_members if m["paid"] and m["username"]}
-
-    await create_collection(db, message.message_id, chat_id)
-    for user_id, username, display_name in participants:
-        await add_collection_member(db, chat_id, user_id, username, display_name)
-
-    if same_message and (paid_user_ids or paid_usernames):
-        await restore_paid_members(db, chat_id, paid_user_ids, paid_usernames)
-
+    await replace_collection(db, chat_id, message.message_id, participants)
     outcome = COLLECTION_UPDATED if same_message else COLLECTION_CREATED
     logger.info(
         "Collection %s: msg_id=%d chat_id=%d members=%d",
@@ -328,7 +278,6 @@ async def handle_reaction_update(
     message_id: int,
     user: Optional[User],
     new_reaction: list,
-    old_reaction: list,
 ):
     """Track reaction changes on the active collection message in this chat."""
     if user is None:
@@ -343,63 +292,26 @@ async def handle_reaction_update(
     if member is None and user.username:
         member = await get_collection_member_by_username(db, chat_id, user.username)
         if member and member["user_id"] is None:
+            # Keep the identity available when an @mention is parsed again on edit.
+            await upsert_chat_member(db, user.id, chat_id, user.username, user.first_name, user.last_name)
             await set_member_user_id(db, member["id"], user.id)
             member = await get_collection_member_by_user_id(db, chat_id, user.id)
 
-    if member is None:
+    if member is None or member["user_id"] != user.id:
         return
 
     paid = len(new_reaction) > 0
     await mark_paid(db, member["id"], paid)
 
-    display_name = member.get("display_name") or member.get("username") or str(user.id)
-    logger.info(
-        "Reaction update: %s (%d) -> paid=%s on msg %d in chat %d",
-        display_name,
-        user.id,
-        paid,
-        message_id,
-        chat_id,
-    )
-
-    if paid and not await get_unpaid_members(db, chat_id):
-        await announce_collection_complete(context, chat_id, message_id)
+    if paid:
+        members = await get_all_collection_members(db, chat_id)
+        if members and all(m["paid"] for m in members):
+            await announce_collection_complete(context, collection, members, timed=True)
 
 
 STAGE_GENTLE = "gentle"
 STAGE_FIRM = "firm"
 STAGE_FINAL = "final"
-
-REMINDER_PHRASES = {
-    STAGE_GENTLE: (
-        "Так, по-хорошему напоминаю: сбор ещё открыт, а вот совесть некоторых — нет.",
-        "Коллектор снова на связи. Пока вежливо: закиньте, будьте людьми.",
-        "Первое напоминание, ещё доброе. Второе будет с меньшим терпением.",
-        "Сбор не закрылся сам, и я тоже не закроюсь, пока не увижу оплату.",
-        "Тук-тук, это я, ваш любимый коллектор. Пока ещё вежливый.",
-        "Небольшое дружеское: деньги сами себя не переведут.",
-    ),
-    STAGE_FIRM: (
-        "Доброе утро! У кого-то оно будет добрым только после перевода.",
-        "Второй раз напоминаю, вежливость на исходе, как и моё терпение.",
-        "Утро, кофе, немного дисциплины — переведите уже, а?",
-        "Я коллектор, не будильник, но раз уж разбудил — заодно и оплатите.",
-        "Список неплательщиков не худеет сам по себе, помогите мне с этим.",
-        "Ещё один шанс сделать всё по-хорошему. Использовать рекомендую.",
-    ),
-    STAGE_FINAL: (
-        "Всё, я сдаюсь — не мой уровень воздействия. {organizer}, забирай, дальше пусть кожаный разбирается лично.",
-        "Терпение коллектора закончилось безвозвратно. Передаю должников {organizer} — с живым человеком аргумент «забыл» уже не прокатит.",
-        "Я слишком вежливый бот для этого разговора. {organizer}, включай кожаное обаяние, я пас.",
-        "Официально прекращаю попытки. {organizer}, эти люди твои — у ботов на них иммунитет выработался.",
-        "Финальное предупреждение закончилось ничем, как обычно. {organizer}, дальше сам, я передаю дело кожаному.",
-        "Всё, сдаю пост. {organizer}, лично разберись — на роботов эти должники давно забили.",
-    ),
-}
-
-
-def get_reminder_message(stage: str) -> str:
-    return random.choice(REMINDER_PHRASES[stage])
 
 
 def build_message_link(chat_id: int, message_id: int) -> Optional[str]:
@@ -410,26 +322,27 @@ def build_message_link(chat_id: int, message_id: int) -> Optional[str]:
     return f"https://t.me/c/{chat_part[4:]}/{message_id}"
 
 
-async def build_reminder_text(db, chat_id: int, message_id: int, stage: str) -> Optional[str]:
-    unpaid = await get_unpaid_members(db, chat_id)
-    if not unpaid:
-        return None
+def build_reminder_text(members, chat_id: int, message_id: int, stage: str, organizer=None) -> str:
+    unpaid = [m for m in members if not m["paid"]]
 
     lines = []
     for member in unpaid:
         if member["username"]:
             lines.append(f"@{member['username']}")
         elif member["user_id"]:
-            display_name = html.escape(member["display_name"] or str(member["user_id"]), quote=False)
-            lines.append(f'<a href="tg://user?id={member["user_id"]}">{display_name}</a>')
+            lines.append(mention_html(member["user_id"], member["display_name"] or str(member["user_id"])))
         else:
             lines.append(html.escape(member.get("display_name") or "??", quote=False))
 
-    intro = get_reminder_message(stage)
+    intro = phrases.pick(chat_id, stage)
     if stage == STAGE_FINAL:
-        intro = intro.format(organizer=await get_organizer_mention(db))
+        intro = intro.format(organizer=organizer)
 
-    text = f"{intro}\n{', '.join(lines)}"
+    bar = phrases.progress(len(members) - len(unpaid), len(members))
+    text = f"{intro}\n\n{bar}\n{', '.join(lines)}"
+
+    if stage != STAGE_FINAL:
+        text += f"\n\n{phrases.REMINDER_HINT}"
 
     link = build_message_link(chat_id, message_id)
     if link:
@@ -438,50 +351,27 @@ async def build_reminder_text(db, chat_id: int, message_id: int, stage: str) -> 
     return text
 
 
-ALL_PAID_PHRASES_WITH_WISH = (
-    "Все скинулись, красавчики! 💪 Хорошей игры!",
-    "Касса закрыта, все оплатили — можно выдыхать. Хорошей игры!",
-    "Ни одного должника! Коллектор доволен и даже улыбается. Хорошей игры!",
-    "Сбор закрыт, все при деньгах, молодцы. Хорошей игры, до встречи на поле!",
-    "Чудо случилось — все оплатили без единого лишнего напоминания. Хорошей игры!",
-    "Все переводы дошли, коллектор уходит отдыхать. Хорошей игры!",
-)
-
-ALL_PAID_PHRASES_NO_WISH = (
-    "Сбор завершён, все скинулись. Спасибо всем!",
-    "Готово — все оплатили. Всем спасибо, красавчики.",
-    "Сбор закрыт, деньги все на месте. Спасибо, что не пришлось никого пинать... почти.",
-    "Все при оплате. Сбор завершён, спасибо каждому.",
-    "Финиш! Все скинулись, сбор закрыт. Всем спасибо.",
-    "Деньги собраны полностью. Сбор завершён, спасибо всем участникам.",
-)
-
-_ALL_PAID_WISH_CUTOFF = (9, 30)
+def _age(collection, now):
+    started = datetime.fromisoformat(collection["created_at"])
+    return now - started.astimezone(_MSK)
 
 
-def get_all_paid_message(now: Optional[datetime] = None) -> str:
-    """Pick an all-paid message: cheerful with a game wish before 9:30 MSK, plain thanks after."""
-    if now is None:
-        now = datetime.now(_MSK)
-    if (now.hour, now.minute) < _ALL_PAID_WISH_CUTOFF:
-        return random.choice(ALL_PAID_PHRASES_WITH_WISH)
-    return random.choice(ALL_PAID_PHRASES_NO_WISH)
-
-
-async def announce_collection_complete(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int):
-    """Announce that a collection just became fully paid, then clear it."""
+async def announce_collection_complete(context, collection, members, timed=False):
     db = await get_connection()
+    chat_id = collection["chat_id"]
+    message_id = collection["message_id"]
+    now = datetime.now(_MSK)
+    elapsed = _age(collection, now) if timed else None
     try:
         await context.bot.send_message(
             chat_id=chat_id,
-            text=get_all_paid_message(),
+            text=phrases.completed(chat_id, len(members), now, elapsed),
             reply_to_message_id=message_id,
         )
-        logger.info("All-paid message sent to chat %d", chat_id)
     except Exception:
         logger.exception("Failed to send all-paid message to chat %d", chat_id)
-    await clear_collection(db, chat_id)
-    logger.info("Collection cleared in chat %d (all paid)", chat_id)
+        return
+    await clear_collection(db, chat_id, message_id, expected_members=members)
 
 
 async def send_reminder(context: ContextTypes.DEFAULT_TYPE, stage: str, reset_after: bool = False):
@@ -491,13 +381,15 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE, stage: str, reset_af
 
     for collection in collections:
         chat_id = collection["chat_id"]
-        text = await build_reminder_text(db, chat_id, collection["message_id"], stage)
-        if text is None:
-            # Normally already handled reactively the moment the last person
-            # paid (see handle_reaction_update) — this is just a safety net.
-            await announce_collection_complete(context, chat_id, collection["message_id"])
+        members = await get_all_collection_members(db, chat_id)
+        if not members or await get_active_collection(db, chat_id) != collection:
+            continue
+        if all(m["paid"] for m in members):
+            await announce_collection_complete(context, collection, members)
             continue
 
+        organizer = await get_organizer_mention(db) if stage == STAGE_FINAL else None
+        text = build_reminder_text(members, chat_id, collection["message_id"], stage, organizer)
         try:
             await context.bot.send_message(
                 chat_id=chat_id,
@@ -508,10 +400,10 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE, stage: str, reset_af
             logger.info("Reminder sent to chat %d", chat_id)
         except Exception:
             logger.exception("Failed to send reminder to chat %d", chat_id)
+            continue
 
         if reset_after:
-            await clear_collection(db, chat_id)
-            logger.info("Collection cleared in chat %d after Friday 15:00 reminder", chat_id)
+            await clear_collection(db, chat_id, collection["message_id"], expected_members=members)
 
 
 def _member_label(member: dict) -> str:
@@ -530,13 +422,20 @@ async def get_status_text(db, chat_id: int) -> str:
     paid = [member for member in members if member["paid"]]
     unpaid = [member for member in members if not member["paid"]]
 
-    lines = [f"Активный сбор (сообщение #{collection['message_id']}):"]
-    lines.append(f"\nОплатили ({len(paid)}):")
+    lines = [
+        "⚽ Текущий сбор",
+        phrases.progress(len(paid), len(members)),
+        f"Сбор открыт {phrases.duration(_age(collection, datetime.now(_MSK)))}",
+        f"\nОтметились ({len(paid)})",
+    ]
     for member in paid:
         lines.append(f"  ✅ {_member_label(member)}")
 
-    lines.append(f"\nНе оплатили ({len(unpaid)}):")
+    lines.append(f"\nЖдём ({len(unpaid)})")
     for member in unpaid:
-        lines.append(f"  ❌ {_member_label(member)}")
+        lines.append(f"  ⏳ {_member_label(member)}")
 
+    link = build_message_link(chat_id, collection["message_id"])
+    if link:
+        lines.append(f"\n📌 {link}")
     return "\n".join(lines)

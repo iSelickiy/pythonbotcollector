@@ -1,4 +1,3 @@
-import inspect
 import os
 import re
 import sqlite3
@@ -12,13 +11,12 @@ os.environ.setdefault("BOT_TOKEN", "123456:test-token")
 from telegram import Chat, Message, MessageEntity, Update, User
 
 import collector
-from bot import on_error, on_message
+import phrases
+from bot import on_message
 from storage import (
-    add_collection_member,
     clear_collection,
     close_connection,
-    create_collection,
-    find_members_by_name,
+    replace_collection,
     get_active_collection,
     get_all_collection_members,
     get_connection,
@@ -155,10 +153,8 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
     async def test_collections_are_independent_per_chat(self):
-        await create_collection(self.db, message_id=10, chat_id=-1001)
-        await create_collection(self.db, message_id=20, chat_id=-1002)
-        await add_collection_member(self.db, -1001, 1, "one", "One")
-        await add_collection_member(self.db, -1002, 2, "two", "Two")
+        await replace_collection(self.db, -1001, 10, [(1, "one", "One")])
+        await replace_collection(self.db, -1002, 20, [(2, "two", "Two")])
 
         await clear_collection(self.db, -1001)
 
@@ -195,7 +191,6 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unicode_before_mention_is_parsed_correctly(self):
         chat_id = -1001
-        await create_collection(self.db, message_id=10, chat_id=chat_id)
         await upsert_chat_member(self.db, 42, chat_id, "PlayerCase", "Player", None)
         sender = User(id=7, first_name="Organizer", is_bot=False, username="organizer")
         text = "⚽️ Сбор: @PlayerCase https://tbank.ru/example"
@@ -241,8 +236,7 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_prefers_username_tag_over_display_name(self):
         chat_id = -1001
-        await create_collection(self.db, message_id=10, chat_id=chat_id)
-        await add_collection_member(self.db, chat_id, 42, "playercase", "Vasily")
+        await replace_collection(self.db, chat_id, 10, [(42, "playercase", "Vasily")])
 
         text = await collector.get_status_text(self.db, chat_id)
 
@@ -284,27 +278,29 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(members), len(TEMPLATE_USERNAMES))
         self.assertEqual(sum(member["paid"] for member in members), 1)
 
-    def test_collection_started_message_is_one_of_the_configured_phrases(self):
-        self.assertIn(collector.get_collection_started_message(), collector.COLLECTION_STARTED_PHRASES)
-
     async def test_build_reminder_text_includes_stage_phrase_and_message_link(self):
         chat_id = -1002102186488
-        await create_collection(self.db, message_id=9430, chat_id=chat_id)
-        await add_collection_member(self.db, chat_id, 42, "unpaidguy", "Unpaid Guy")
+        await replace_collection(self.db, chat_id, 9430, [(42, "unpaidguy", "Unpaid Guy")])
 
-        text = await collector.build_reminder_text(self.db, chat_id, 9430, collector.STAGE_GENTLE)
+        context = MagicMock()
+        context.bot.send_message = AsyncMock()
+        await collector.send_reminder(context, collector.STAGE_GENTLE)
+        text = context.bot.send_message.call_args.kwargs["text"]
 
         self.assertIn("@unpaidguy", text)
         self.assertIn("https://t.me/c/2102186488/9430", text)
-        self.assertTrue(any(phrase in text for phrase in collector.REMINDER_PHRASES[collector.STAGE_GENTLE]))
+        self.assertIsNotNone(await get_active_collection(self.db, chat_id))
+        self.assertTrue(any(phrase in text for phrase in phrases.GENTLE + phrases.GENTLE_RARE))
 
     async def test_build_reminder_text_final_stage_mentions_organizer(self):
         collector.ORGANIZER_USERNAME = "seankalejs"
         chat_id = -1002102186488
-        await create_collection(self.db, message_id=9430, chat_id=chat_id)
-        await add_collection_member(self.db, chat_id, 42, "unpaidguy", "Unpaid Guy")
+        await replace_collection(self.db, chat_id, 9430, [(42, "unpaidguy", "Unpaid Guy")])
 
-        text = await collector.build_reminder_text(self.db, chat_id, 9430, collector.STAGE_FINAL)
+        context = MagicMock()
+        context.bot.send_message = AsyncMock()
+        await collector.send_reminder(context, collector.STAGE_FINAL)
+        text = context.bot.send_message.call_args.kwargs["text"]
 
         self.assertIn("@seankalejs", text)
         self.assertIn("@unpaidguy", text)
@@ -319,64 +315,35 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
     def test_build_message_link_returns_none_for_a_private_chat(self):
         self.assertIsNone(collector.build_message_link(137796019, 10))
 
-    def test_reminder_message_is_one_of_the_configured_phrases_for_stage(self):
-        self.assertIn(
-            collector.get_reminder_message(collector.STAGE_GENTLE),
-            collector.REMINDER_PHRASES[collector.STAGE_GENTLE],
-        )
-
     async def test_find_members_by_name_requires_exact_match_not_substring(self):
         chat_id = -1001
         await upsert_chat_member(self.db, 42, chat_id, "vvp969", "Филипп", "Москалёв")
 
-        exact = await find_members_by_name(self.db, chat_id, "филипп")
-        self.assertEqual([m["user_id"] for m in exact], [42])
+        exact = await collector.extract_participants(self.db, _message_with_mentions(text="филипп"), chat_id)
+        self.assertEqual([m[0] for m in exact], [42])
+        self.assertEqual(await collector.extract_participants(self.db, _message_with_mentions(text="или"), chat_id), [])
 
-        # "или" is a common word that happens to appear inside "Филипп" —
-        # it must not match, or an uninvolved person gets pulled into a collection.
-        substring_collision = await find_members_by_name(self.db, chat_id, "или")
-        self.assertEqual(substring_collision, [])
-
-    async def test_extract_participants_ignores_common_word_inside_a_name(self):
-        chat_id = -1001
-        await upsert_chat_member(self.db, 42, chat_id, "vvp969", "Филипп", "Москалёв")
-        sender = User(id=7, first_name="Organizer", is_bot=False, username="organizer")
-        message = Message(
-            message_id=10,
-            date=datetime.now(timezone.utc),
-            chat=Chat(chat_id, Chat.SUPERGROUP),
-            from_user=sender,
-            text="Сбор в четверг или в пятницу, как получится https://tbank.ru/example",
-        )
-
-        self.assertEqual(await collector.extract_participants(self.db, message, chat_id), [])
-
-    async def test_send_reminder_sends_nag_text_when_someone_unpaid(self):
-        chat_id = -1002102186488
-        await create_collection(self.db, message_id=9430, chat_id=chat_id)
-        await add_collection_member(self.db, chat_id, 42, "unpaidguy", "Unpaid Guy")
-
-        context = MagicMock()
-        context.bot.send_message = AsyncMock()
-
-        await collector.send_reminder(context, stage=collector.STAGE_GENTLE)
-
-        sent_text = context.bot.send_message.call_args.kwargs["text"]
-        self.assertIn("@unpaidguy", sent_text)
-        self.assertIsNotNone(await get_active_collection(self.db, chat_id))
+    async def test_edit_keeps_identity_learned_from_reaction(self):
+        message = _message_with_mentions(text="@player @another https://tbank.ru/pay")
+        await collector.handle_collection_message(message, -1001)
+        user = User(id=42, first_name="Player", is_bot=False, username="player")
+        await collector.handle_reaction_update(MagicMock(), -1001, 10, user, ["👍"])
+        await collector.handle_collection_message(message, -1001)
+        members = await get_all_collection_members(self.db, -1001)
+        self.assertEqual([(m["user_id"], m["paid"]) for m in members if m["username"] == "player"], [(42, 1)])
+        self.assertIn("1 из 2 · 50%", await collector.get_status_text(self.db, -1001))
 
     def test_get_all_paid_message_before_930_msk_wishes_a_good_game(self):
         before_cutoff = datetime(2026, 7, 24, 9, 29, tzinfo=collector._MSK)
-        self.assertIn(collector.get_all_paid_message(before_cutoff), collector.ALL_PAID_PHRASES_WITH_WISH)
+        self.assertIn("Хорошей игры!", phrases.completed(-1001, 1, before_cutoff))
 
     def test_get_all_paid_message_at_or_after_930_msk_is_plain_thanks(self):
         at_cutoff = datetime(2026, 7, 24, 9, 30, tzinfo=collector._MSK)
-        self.assertIn(collector.get_all_paid_message(at_cutoff), collector.ALL_PAID_PHRASES_NO_WISH)
+        self.assertNotIn("Хорошей игры!", phrases.completed(-1001, 1, at_cutoff))
 
     async def test_send_reminder_announces_completion_as_a_fallback_when_all_paid(self):
         chat_id = -1002102186488
-        await create_collection(self.db, message_id=9430, chat_id=chat_id)
-        await add_collection_member(self.db, chat_id, 42, "paidguy", "Paid Guy")
+        await replace_collection(self.db, chat_id, 9430, [(42, "paidguy", "Paid Guy")])
         member = (await get_all_collection_members(self.db, chat_id))[0]
         await mark_paid(self.db, member["id"], True)
 
@@ -386,13 +353,13 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
         await collector.send_reminder(context, stage=collector.STAGE_FIRM)
 
         sent_text = context.bot.send_message.call_args.kwargs["text"]
-        self.assertIn(sent_text, collector.ALL_PAID_PHRASES_WITH_WISH + collector.ALL_PAID_PHRASES_NO_WISH)
+        self.assertIn("Отметились 1 из 1", sent_text)
+        self.assertNotIn("Время сбора", sent_text)
         self.assertIsNone(await get_active_collection(self.db, chat_id))
 
     async def test_handle_reaction_update_announces_completion_when_last_member_pays(self):
         chat_id = -1002102186488
-        await create_collection(self.db, message_id=9430, chat_id=chat_id)
-        await add_collection_member(self.db, chat_id, 42, "lastguy", "Last Guy")
+        await replace_collection(self.db, chat_id, 9430, [(42, "lastguy", "Last Guy")])
         user = User(id=42, first_name="Last", is_bot=False, username="lastguy")
 
         context = MagicMock()
@@ -404,19 +371,17 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
             message_id=9430,
             user=user,
             new_reaction=["👍"],
-            old_reaction=[],
         )
 
         context.bot.send_message.assert_called_once()
         sent_text = context.bot.send_message.call_args.kwargs["text"]
-        self.assertIn(sent_text, collector.ALL_PAID_PHRASES_WITH_WISH + collector.ALL_PAID_PHRASES_NO_WISH)
+        self.assertIn("Отметились 1 из 1", sent_text)
+        self.assertIn("Время сбора", sent_text)
         self.assertIsNone(await get_active_collection(self.db, chat_id))
 
     async def test_handle_reaction_update_does_not_announce_while_someone_still_unpaid(self):
         chat_id = -1002102186488
-        await create_collection(self.db, message_id=9430, chat_id=chat_id)
-        await add_collection_member(self.db, chat_id, 42, "payer", "Payer")
-        await add_collection_member(self.db, chat_id, 43, "stillowes", "Still Owes")
+        await replace_collection(self.db, chat_id, 9430, [(42, "payer", "Payer"), (43, "stillowes", "Still Owes")])
         user = User(id=42, first_name="Payer", is_bot=False, username="payer")
 
         context = MagicMock()
@@ -428,7 +393,6 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
             message_id=9430,
             user=user,
             new_reaction=["👍"],
-            old_reaction=[],
         )
 
         context.bot.send_message.assert_not_called()
@@ -457,7 +421,7 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
         bot = await self._send_as_organizer(_message_with_mentions(text=COLLECTION_TEMPLATE))
 
         bot.send_message.assert_called_once()
-        self.assertIn(bot.send_message.call_args.kwargs["text"], collector.COLLECTION_STARTED_PHRASES)
+        self.assertIn(phrases.PAYMENT_HINT, bot.send_message.call_args.kwargs["text"])
         self.assertEqual((await get_active_collection(self.db, -1001))["message_id"], 10)
 
     async def test_organizer_answering_with_just_the_link_starts_nothing(self):
@@ -479,8 +443,128 @@ class BotCoreTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(await get_active_collection(self.db, -1001))
 
-    def test_error_handler_is_async(self):
-        self.assertTrue(inspect.iscoroutinefunction(on_error))
+    async def test_old_edit_cannot_replace_a_newer_collection(self):
+        await self._send_as_organizer(_message_with_mentions(text=COLLECTION_TEMPLATE, message_id=20))
+        member = (await get_all_collection_members(self.db, -1001))[0]
+        await mark_paid(self.db, member["id"], True)
+        before = await get_all_collection_members(self.db, -1001)
+
+        bot = await self._send_as_organizer(_message_with_mentions(text=COLLECTION_TEMPLATE), edited=True)
+
+        bot.send_message.assert_not_called()
+        self.assertEqual((await get_active_collection(self.db, -1001))["message_id"], 20)
+        self.assertEqual(await get_all_collection_members(self.db, -1001), before)
+
+    async def test_edit_cannot_reopen_closed_collection(self):
+        await self._send_as_organizer(_message_with_mentions(text=COLLECTION_TEMPLATE))
+        await clear_collection(self.db, -1001)
+        bot = await self._send_as_organizer(_message_with_mentions(text=COLLECTION_TEMPLATE), edited=True)
+        bot.send_message.assert_not_called()
+        self.assertIsNone(await get_active_collection(self.db, -1001))
+
+    async def test_failed_final_reminder_and_completion_keep_member_state(self):
+        await replace_collection(self.db, -1001, 10, [(42, "player", "Player")])
+        member = (await get_all_collection_members(self.db, -1001))[0]
+        context = MagicMock()
+        context.bot.send_message = AsyncMock(side_effect=TimeoutError())
+
+        for paid in (False, True):
+            with self.subTest(paid=paid):
+                await mark_paid(self.db, member["id"], paid)
+                context.bot.send_message.reset_mock()
+                with self.assertLogs(level="ERROR"):
+                    await collector.send_reminder(context, collector.STAGE_FINAL, reset_after=True)
+                context.bot.send_message.assert_awaited_once()
+                self.assertEqual((await get_active_collection(self.db, -1001))["message_id"], 10)
+                self.assertEqual((await get_all_collection_members(self.db, -1001))[0]["paid"], paid)
+
+    async def test_new_collection_survives_previous_final_send(self):
+        async def start_next_collection(**kwargs):
+            await replace_collection(self.db, -1001, 20, [(43, "newplayer", "New")])
+
+        context = MagicMock()
+        context.bot.send_message = AsyncMock(side_effect=start_next_collection)
+        for paid in (False, True):
+            with self.subTest(paid=paid):
+                await replace_collection(self.db, -1001, 10, [(42, "player", "Player")])
+                member = (await get_all_collection_members(self.db, -1001))[0]
+                await mark_paid(self.db, member["id"], paid)
+                await collector.send_reminder(context, collector.STAGE_FINAL, reset_after=True)
+                self.assertEqual((await get_active_collection(self.db, -1001))["message_id"], 20)
+                self.assertEqual((await get_all_collection_members(self.db, -1001))[0]["user_id"], 43)
+
+    async def test_changes_during_send_survive_cleanup(self):
+        roster = [(42, "player", "Player")]
+        context = MagicMock()
+        for paid in (False, True):
+            await replace_collection(self.db, -1001, 10, roster)
+            member = (await get_all_collection_members(self.db, -1001))[0]
+            await mark_paid(self.db, member["id"], paid)
+
+            async def change_during_send(**kwargs):
+                if paid:
+                    await mark_paid(self.db, member["id"], False)
+                else:
+                    await replace_collection(self.db, -1001, 10, roster + [(43, "newplayer", "New")])
+
+            context.bot.send_message = AsyncMock(side_effect=change_during_send)
+            await collector.send_reminder(context, collector.STAGE_FINAL, reset_after=True)
+            members = await get_all_collection_members(self.db, -1001)
+            self.assertEqual(len(members), 1 if paid else 2)
+            self.assertFalse(members[0]["paid"])
+
+    async def test_username_transfer_and_ambiguous_history(self):
+        message = _message_with_mentions(text="@player")
+        await upsert_chat_member(self.db, 42, -1001, "Player", "Old", None)
+        await upsert_chat_member(self.db, 43, -1001, "player", "New", None)
+        self.assertEqual(await collector.extract_participants(self.db, message, -1001), [(43, "player", "New")])
+        await self.db.execute("UPDATE chat_members SET username = 'Player' WHERE user_id = 42")
+        self.assertEqual(await collector.extract_participants(self.db, message, -1001), [(None, "player", "@player")])
+
+    async def test_failed_member_insert_rolls_back_whole_collection(self):
+        await replace_collection(self.db, -1001, 10, [(42, "player", "Player")])
+        member = (await get_all_collection_members(self.db, -1001))[0]
+        await mark_paid(self.db, member["id"], True)
+        before = await get_all_collection_members(self.db, -1001)
+        await self.db.execute("""
+            CREATE TRIGGER fail_second_insert BEFORE INSERT ON collection_members
+            WHEN EXISTS (SELECT 1 FROM collection_members WHERE chat_id = NEW.chat_id)
+            BEGIN SELECT RAISE(ABORT, 'second insert failed'); END
+        """)
+        await self.db.commit()
+
+        message = _message_with_mentions(text=COLLECTION_TEMPLATE, message_id=20)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "second insert failed"):
+            await collector.handle_collection_message(message, -1001)
+
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual((await get_active_collection(self.db, -1001))["message_id"], 10)
+        self.assertEqual(await get_all_collection_members(self.db, -1001), before)
+
+    async def test_edit_preserves_original_start_time(self):
+        await self._send_as_organizer(_message_with_mentions(text=COLLECTION_TEMPLATE))
+        started = "2026-01-01T10:15:00"
+        await self.db.execute("UPDATE active_collection SET created_at = ? WHERE chat_id = -1001", (started,))
+        await self.db.commit()
+        await self._send_as_organizer(
+            _message_with_mentions(text=COLLECTION_TEMPLATE + " @anotherplayer"), edited=True
+        )
+        self.assertEqual((await get_active_collection(self.db, -1001))["created_at"], started)
+        members = await get_all_collection_members(self.db, -1001)
+        self.assertIn("anotherplayer", [m["username"] for m in members])
+
+    async def test_reassigned_username_cannot_mark_another_user_paid(self):
+        await replace_collection(self.db, -1001, 10, [(42, "player", "Player")])
+        other = User(id=43, first_name="Other", is_bot=False, username="player")
+        context = MagicMock()
+        context.bot.send_message = AsyncMock()
+
+        await collector.handle_reaction_update(context, -1001, 10, other, new_reaction=["👍"])
+
+        context.bot.send_message.assert_not_called()
+        member = (await get_all_collection_members(self.db, -1001))[0]
+        self.assertEqual(member["user_id"], 42)
+        self.assertFalse(member["paid"])
 
 
 class LegacyMigrationTests(unittest.IsolatedAsyncioTestCase):
